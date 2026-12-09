@@ -252,6 +252,7 @@ struct ObjectInfo {
 #define                             kCanBeDefaultSystemDevice           true
 #endif
 
+static dispatch_queue_t gPlugIn_HostQueue = NULL;
 static pthread_mutex_t              gPlugIn_StateMutex                  = PTHREAD_MUTEX_INITIALIZER;
 static UInt32                       gPlugIn_RefCount                    = 0;
 static AudioServerPlugInHostRef     gPlugIn_Host                        = NULL;
@@ -746,6 +747,9 @@ static OSStatus	BlackHole_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
 	
 	//	store the AudioServerPlugInHostRef
 	gPlugIn_Host = inHost;
+    
+    // setup the host queue
+    gPlugIn_HostQueue = dispatch_queue_create("BlackHole.HostQueue", DISPATCH_QUEUE_SERIAL);
 	
 	//	initialize the box acquired property from the settings
 	CFPropertyListRef theSettingsData = NULL;
@@ -1222,10 +1226,21 @@ static OSStatus	BlackHole_SetPropertyData(AudioServerPlugInDriverRef inDriver, A
 	};
 
 	//	send any notifications
-	if(theNumberPropertiesChanged > 0)
-	{
-		gPlugIn_Host->PropertiesChanged(gPlugIn_Host, inObjectID, theNumberPropertiesChanged, theChangedAddresses);
-	}
+    if(theNumberPropertiesChanged > 0)
+    {
+        struct {
+            AudioObjectPropertyAddress addresses[2];
+        } changes = {0};
+
+        for(UInt32 i = 0; i < theNumberPropertiesChanged; ++i)
+        {
+            changes.addresses[i] = theChangedAddresses[i];
+        }
+
+        dispatch_async(gPlugIn_HostQueue, ^{
+            gPlugIn_Host->PropertiesChanged(gPlugIn_Host, inObjectID, theNumberPropertiesChanged, changes.addresses);
+        });
+    }
 
 Done:
 	return theAnswer;
@@ -2128,8 +2143,10 @@ static OSStatus	BlackHole_SetBoxPropertyData(AudioServerPlugInDriverRef inDriver
 				{
 					//	the new value is different from the old value, so save it
 					gBox_Acquired = *((UInt32*)inData) != 0;
-					gPlugIn_Host->WriteToStorage(gPlugIn_Host, CFSTR("box acquired"), gBox_Acquired ? kCFBooleanTrue : kCFBooleanFalse);
-					
+                    UInt32 isAcquired = gBox_Acquired;
+                    dispatch_async(gPlugIn_HostQueue, ^{
+                        gPlugIn_Host->WriteToStorage(gPlugIn_Host, CFSTR("box acquired"), isAcquired ? kCFBooleanTrue : kCFBooleanFalse);
+                    });
 					//	and it means that this property and the device list property have changed
 					*outNumberPropertiesChanged = 2;
 					outChangedAddresses[0].mSelector = kAudioBoxPropertyAcquired;
@@ -2140,11 +2157,15 @@ static OSStatus	BlackHole_SetBoxPropertyData(AudioServerPlugInDriverRef inDriver
 					outChangedAddresses[1].mElement = kAudioObjectPropertyElementMain;
 					
 					//	but it also means that the device list has changed for the plug-in too
-					dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),	^()
-																									{
-																										AudioObjectPropertyAddress theAddress = { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-																										gPlugIn_Host->PropertiesChanged(gPlugIn_Host, kObjectID_PlugIn, 1, &theAddress);
-																									});
+                    dispatch_async(gPlugIn_HostQueue, ^{
+                        AudioObjectPropertyAddress theAddress = {
+                            kAudioPlugInPropertyDeviceList,
+                            kAudioObjectPropertyScopeGlobal,
+                            kAudioObjectPropertyElementMain
+                        };
+
+                        gPlugIn_Host->PropertiesChanged(gPlugIn_Host, kObjectID_PlugIn, 1, &theAddress);
+                    });
 				}
 				pthread_mutex_unlock(&gPlugIn_StateMutex);
 			}
