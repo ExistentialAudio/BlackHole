@@ -128,6 +128,7 @@ enum
     ChangeAction_SetSampleRate          = 1,
     ChangeAction_EnablePitchControl     = 2,
     ChangeAction_DisablePitchControl    = 3,
+    ChangeAction_SetChannelCount        = 4,
 };
 
 enum ObjectType
@@ -240,6 +241,16 @@ struct ObjectInfo {
 #define                             kNumber_Of_Channels                 2
 #endif
 
+//	WaveCast: kNumber_Of_Channels is the MAXIMUM channel count. It sizes the ring buffer and is
+//	baked into the device UID, so the UID never changes. The ACTIVE channel count (what the
+//	streams report) is switchable at runtime through the custom device property
+//	kWaveCast_PropertyChannelCount ('wcch', a CFNumber) and persisted in plug-in storage.
+#ifndef kDefault_Channels
+#define                             kDefault_Channels                   kNumber_Of_Channels
+#endif
+#define                             kWaveCast_PropertyChannelCount      'wcch'
+#define                             kWaveCast_ChannelCountStorageKey    CFSTR("channel count")
+
 #ifndef kEnableVolumeControl
 #define                             kEnableVolumeControl                 true
 #endif
@@ -269,6 +280,8 @@ static Boolean                      gBox_Acquired                       = kBox_A
 static pthread_mutex_t              gDevice_IOMutex                     = PTHREAD_MUTEX_INITIALIZER;
 static Float64                      gDevice_SampleRate                  = 48000.0;
 static Float64                      gDevice_RequestedSampleRate         = 0.0;
+static UInt32                       gChannelCount                       = kDefault_Channels;
+static UInt32                       gRequestedChannelCount              = kDefault_Channels;
 static UInt64                       gDevice_IOIsRunning                 = 0;
 static UInt64                       gDevice2_IOIsRunning                = 0;
 static const UInt32                 kDevice_RingBufferSize              = 16384;
@@ -336,7 +349,7 @@ static const UInt32                 kDevice_SampleRatesSize             = sizeof
 
 #define                             kBits_Per_Channel                   32
 #define                             kBytes_Per_Channel                  (kBits_Per_Channel/ 8)
-#define                             kBytes_Per_Frame                    (kNumber_Of_Channels * kBytes_Per_Channel)
+#define                             kBytes_Per_Frame                    (gChannelCount * kBytes_Per_Channel)
 #define                             kRing_Buffer_Frame_Size             ((65536 + kLatency_Frame_Size))
 static Float32*                     gRingBuffer = NULL;
 
@@ -781,6 +794,23 @@ static OSStatus	BlackHole_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
 		CFRelease(theSettingsData);
 	}
 	
+	//	WaveCast: restore the active channel count
+	theSettingsData = NULL;
+	gPlugIn_Host->CopyFromStorage(gPlugIn_Host, kWaveCast_ChannelCountStorageKey, &theSettingsData);
+	if(theSettingsData != NULL)
+	{
+		if(CFGetTypeID(theSettingsData) == CFNumberGetTypeID())
+		{
+			SInt32 theValue = 0;
+			CFNumberGetValue((CFNumberRef)theSettingsData, kCFNumberSInt32Type, &theValue);
+			if(theValue >= 1 && theValue <= kNumber_Of_Channels)
+			{
+				gChannelCount = gRequestedChannelCount = (UInt32)theValue;
+			}
+		}
+		CFRelease(theSettingsData);
+	}
+	
 	//	set the box name directly as a last resort
 	if(gBox_Name == NULL)
 	{
@@ -939,6 +969,31 @@ static OSStatus	BlackHole_PerformDeviceConfigurationChange(AudioServerPlugInDriv
             pthread_mutex_unlock(&gPlugIn_StateMutex);
             
             // DebugMsg("BlackHole theTimeBaseInfo.numer: %u \t theTimeBaseInfo.denom: %u", theTimeBaseInfo.numer, theTimeBaseInfo.denom);
+            break;
+        case ChangeAction_SetChannelCount:
+            {
+                //	IO is stopped by the HAL while this runs. The ring buffer is always allocated
+                //	for kNumber_Of_Channels, so only the stride changes; clear it so no audio
+                //	recorded with the old stride is ever read back with the new one.
+                pthread_mutex_lock(&gPlugIn_StateMutex);
+                gChannelCount = gRequestedChannelCount;
+                if(gRingBuffer != NULL)
+                {
+                    vDSP_vclr(gRingBuffer, 1, kRing_Buffer_Frame_Size * kNumber_Of_Channels);
+                }
+                SInt32 theCount = (SInt32)gChannelCount;
+                pthread_mutex_unlock(&gPlugIn_StateMutex);
+
+                //	Host calls go through gPlugIn_HostQueue, like upstream's #910 deadlock fix.
+                //	The HAL works out the stream-format changes itself; custom properties are ours to announce.
+                dispatch_async(gPlugIn_HostQueue, ^{
+                    CFNumberRef theNumber = CFNumberCreate(NULL, kCFNumberSInt32Type, &theCount);
+                    gPlugIn_Host->WriteToStorage(gPlugIn_Host, kWaveCast_ChannelCountStorageKey, theNumber);
+                    CFRelease(theNumber);
+                    AudioObjectPropertyAddress theAddress = { kWaveCast_PropertyChannelCount, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    gPlugIn_Host->PropertiesChanged(gPlugIn_Host, inDeviceObjectID, 1, &theAddress);
+                });
+            }
             break;
     };
 	
@@ -2221,6 +2276,8 @@ static Boolean	BlackHole_HasDeviceProperty(AudioServerPlugInDriverRef inDriver, 
 		case kAudioDevicePropertyZeroTimeStampPeriod:
 		case kAudioDevicePropertyIcon:
 		case kAudioDevicePropertyStreams:
+		case kAudioObjectPropertyCustomPropertyInfoList:
+		case kWaveCast_PropertyChannelCount:
 			theAnswer = true;
 			break;
 			
@@ -2284,10 +2341,12 @@ static OSStatus	BlackHole_IsDevicePropertySettable(AudioServerPlugInDriverRef in
 		case kAudioDevicePropertyPreferredChannelLayout:
 		case kAudioDevicePropertyZeroTimeStampPeriod:
 		case kAudioDevicePropertyIcon:
+		case kAudioObjectPropertyCustomPropertyInfoList:
 			*outIsSettable = false;
 			break;
 		
 		case kAudioDevicePropertyNominalSampleRate:
+		case kWaveCast_PropertyChannelCount:
 			*outIsSettable = true;
 			break;
 		
@@ -2413,7 +2472,7 @@ static OSStatus	BlackHole_GetDevicePropertyDataSize(AudioServerPlugInDriverRef i
 			break;
 
 		case kAudioDevicePropertyPreferredChannelLayout:
-			*outDataSize = offsetof(AudioChannelLayout, mChannelDescriptions) + (kNumber_Of_Channels * sizeof(AudioChannelDescription));
+			*outDataSize = offsetof(AudioChannelLayout, mChannelDescriptions) + (gChannelCount * sizeof(AudioChannelDescription));
 			break;
 
 		case kAudioDevicePropertyZeroTimeStampPeriod:
@@ -2422,6 +2481,14 @@ static OSStatus	BlackHole_GetDevicePropertyDataSize(AudioServerPlugInDriverRef i
 
 		case kAudioDevicePropertyIcon:
 			*outDataSize = sizeof(CFURLRef);
+			break;
+
+		case kAudioObjectPropertyCustomPropertyInfoList:
+			*outDataSize = sizeof(AudioServerPlugInCustomPropertyInfo);
+			break;
+
+		case kWaveCast_PropertyChannelCount:
+			*outDataSize = sizeof(CFPropertyListRef);
 			break;
 
 		default:
@@ -2834,12 +2901,12 @@ static OSStatus	BlackHole_GetDevicePropertyData(AudioServerPlugInDriverRef inDri
 			//	by default. For this device, we return a stereo ACL.
 			{
 				//	calculate how big the
-				UInt32 theACLSize = offsetof(AudioChannelLayout, mChannelDescriptions) + (kNumber_Of_Channels * sizeof(AudioChannelDescription));
+				UInt32 theACLSize = offsetof(AudioChannelLayout, mChannelDescriptions) + (gChannelCount * sizeof(AudioChannelDescription));
 				FailWithAction(inDataSize < theACLSize, theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetDevicePropertyData: not enough space for the return value of kAudioDevicePropertyPreferredChannelLayout for the device");
 				((AudioChannelLayout*)outData)->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
 				((AudioChannelLayout*)outData)->mChannelBitmap = 0;
-				((AudioChannelLayout*)outData)->mNumberChannelDescriptions = kNumber_Of_Channels;
-				for(theItemIndex = 0; theItemIndex < kNumber_Of_Channels; ++theItemIndex)
+				((AudioChannelLayout*)outData)->mNumberChannelDescriptions = gChannelCount;
+				for(theItemIndex = 0; theItemIndex < gChannelCount; ++theItemIndex)
 				{
 					((AudioChannelLayout*)outData)->mChannelDescriptions[theItemIndex].mChannelLabel = kAudioChannelLabel_Left + theItemIndex;
 					((AudioChannelLayout*)outData)->mChannelDescriptions[theItemIndex].mChannelFlags = 0;
@@ -2869,6 +2936,27 @@ static OSStatus	BlackHole_GetDevicePropertyData(AudioServerPlugInDriverRef inDri
 				FailWithAction(theURL == NULL, theAnswer = kAudioHardwareUnspecifiedError, Done, "BlackHole_GetDevicePropertyData: could not get the URL for kAudioDevicePropertyIcon");
 				*((CFURLRef*)outData) = theURL;
 				*outDataSize = sizeof(CFURLRef);
+			}
+			break;
+
+		case kAudioObjectPropertyCustomPropertyInfoList:
+			//	WaveCast: declares 'wcch' so the HAL marshals it as a CFPropertyList.
+			FailWithAction(inDataSize < sizeof(AudioServerPlugInCustomPropertyInfo), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetDevicePropertyData: not enough space for kAudioObjectPropertyCustomPropertyInfoList");
+			((AudioServerPlugInCustomPropertyInfo*)outData)->mSelector = kWaveCast_PropertyChannelCount;
+			((AudioServerPlugInCustomPropertyInfo*)outData)->mPropertyDataType = kAudioServerPlugInCustomPropertyDataTypeCFPropertyList;
+			((AudioServerPlugInCustomPropertyInfo*)outData)->mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone;
+			*outDataSize = sizeof(AudioServerPlugInCustomPropertyInfo);
+			break;
+
+		case kWaveCast_PropertyChannelCount:
+			//	WaveCast: the active channel count as a CFNumber (caller releases it).
+			{
+				FailWithAction(inDataSize < sizeof(CFPropertyListRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetDevicePropertyData: not enough space for the channel count");
+				pthread_mutex_lock(&gPlugIn_StateMutex);
+				SInt32 theCount = (SInt32)gChannelCount;
+				pthread_mutex_unlock(&gPlugIn_StateMutex);
+				*((CFPropertyListRef*)outData) = CFNumberCreate(NULL, kCFNumberSInt32Type, &theCount);
+				*outDataSize = sizeof(CFPropertyListRef);
 			}
 			break;
 			
@@ -2921,6 +3009,32 @@ static OSStatus	BlackHole_SetDevicePropertyData(AudioServerPlugInDriverRef inDri
 			{
 				//	we dispatch this so that the change can happen asynchronously
 				dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ gPlugIn_Host->RequestDeviceConfigurationChange(gPlugIn_Host, kObjectID_Device, ChangeAction_SetSampleRate, NULL); });
+			}
+			break;
+
+		case kWaveCast_PropertyChannelCount:
+			//	WaveCast: switch the active channel count (1…kNumber_Of_Channels) through the
+			//	RequestConfigChange/PerformConfigChange machinery, like the sample rate.
+			{
+				FailWithAction(inDataSize != sizeof(CFPropertyListRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_SetDevicePropertyData: wrong size for the channel count");
+				CFPropertyListRef theValue = *((const CFPropertyListRef*)inData);
+				FailWithAction(theValue == NULL || CFGetTypeID(theValue) != CFNumberGetTypeID(), theAnswer = kAudioHardwareIllegalOperationError, Done, "BlackHole_SetDevicePropertyData: channel count is not a CFNumber");
+				SInt32 theCount = 0;
+				CFNumberGetValue((CFNumberRef)theValue, kCFNumberSInt32Type, &theCount);
+				FailWithAction(theCount < 1 || theCount > kNumber_Of_Channels, theAnswer = kAudioHardwareIllegalOperationError, Done, "BlackHole_SetDevicePropertyData: channel count out of range");
+
+				pthread_mutex_lock(&gPlugIn_StateMutex);
+				UInt32 theOldCount = gChannelCount;
+				gRequestedChannelCount = (UInt32)theCount;
+				pthread_mutex_unlock(&gPlugIn_StateMutex);
+				if((UInt32)theCount != theOldCount)
+				{
+					//	both devices share the ring buffer and the channel count
+					dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+						gPlugIn_Host->RequestDeviceConfigurationChange(gPlugIn_Host, kObjectID_Device, ChangeAction_SetChannelCount, NULL);
+						gPlugIn_Host->RequestDeviceConfigurationChange(gPlugIn_Host, kObjectID_Device2, ChangeAction_SetChannelCount, NULL);
+					});
+				}
 			}
 			break;
 		
@@ -3203,10 +3317,10 @@ static OSStatus	BlackHole_GetStreamPropertyData(AudioServerPlugInDriverRef inDri
             ((AudioStreamBasicDescription*)outData)->mSampleRate = gDevice_SampleRate;
             ((AudioStreamBasicDescription*)outData)->mFormatID = kAudioFormatLinearPCM;
             ((AudioStreamBasicDescription*)outData)->mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked;
-            ((AudioStreamBasicDescription*)outData)->mBytesPerPacket = kBytes_Per_Channel * kNumber_Of_Channels;
+            ((AudioStreamBasicDescription*)outData)->mBytesPerPacket = kBytes_Per_Channel * gChannelCount;
             ((AudioStreamBasicDescription*)outData)->mFramesPerPacket = 1;
-            ((AudioStreamBasicDescription*)outData)->mBytesPerFrame = kBytes_Per_Channel * kNumber_Of_Channels;
-            ((AudioStreamBasicDescription*)outData)->mChannelsPerFrame = kNumber_Of_Channels;
+            ((AudioStreamBasicDescription*)outData)->mBytesPerFrame = kBytes_Per_Channel * gChannelCount;
+            ((AudioStreamBasicDescription*)outData)->mChannelsPerFrame = gChannelCount;
             ((AudioStreamBasicDescription*)outData)->mBitsPerChannel = kBits_Per_Channel;
 			pthread_mutex_unlock(&gPlugIn_StateMutex);
 			*outDataSize = sizeof(AudioStreamBasicDescription);
@@ -3237,7 +3351,7 @@ static OSStatus	BlackHole_GetStreamPropertyData(AudioServerPlugInDriverRef inDri
                 ((AudioStreamRangedDescription*)outData)[i].mFormat.mBytesPerPacket = kBytes_Per_Frame;
                 ((AudioStreamRangedDescription*)outData)[i].mFormat.mFramesPerPacket = 1;
                 ((AudioStreamRangedDescription*)outData)[i].mFormat.mBytesPerFrame = kBytes_Per_Frame;
-                ((AudioStreamRangedDescription*)outData)[i].mFormat.mChannelsPerFrame = kNumber_Of_Channels;
+                ((AudioStreamRangedDescription*)outData)[i].mFormat.mChannelsPerFrame = gChannelCount;
                 ((AudioStreamRangedDescription*)outData)[i].mFormat.mBitsPerChannel = kBits_Per_Channel;
                 ((AudioStreamRangedDescription*)outData)[i].mSampleRateRange.mMinimum = kDevice_SampleRates[i];
                 ((AudioStreamRangedDescription*)outData)[i].mSampleRateRange.mMaximum = kDevice_SampleRates[i];
@@ -3321,7 +3435,7 @@ static OSStatus	BlackHole_SetStreamPropertyData(AudioServerPlugInDriverRef inDri
 			FailWithAction(((const AudioStreamBasicDescription*)inData)->mBytesPerPacket != kBytes_Per_Frame, theAnswer = kAudioDeviceUnsupportedFormatError, Done, "BlackHole_SetStreamPropertyData: unsupported bytes per packet for kAudioStreamPropertyPhysicalFormat");
 			FailWithAction(((const AudioStreamBasicDescription*)inData)->mFramesPerPacket != 1, theAnswer = kAudioDeviceUnsupportedFormatError, Done, "BlackHole_SetStreamPropertyData: unsupported frames per packet for kAudioStreamPropertyPhysicalFormat");
 			FailWithAction(((const AudioStreamBasicDescription*)inData)->mBytesPerFrame != kBytes_Per_Frame, theAnswer = kAudioDeviceUnsupportedFormatError, Done, "BlackHole_SetStreamPropertyData: unsupported bytes per frame for kAudioStreamPropertyPhysicalFormat");
-			FailWithAction(((const AudioStreamBasicDescription*)inData)->mChannelsPerFrame != kNumber_Of_Channels, theAnswer = kAudioDeviceUnsupportedFormatError, Done, "BlackHole_SetStreamPropertyData: unsupported channels per frame for kAudioStreamPropertyPhysicalFormat");
+			FailWithAction(((const AudioStreamBasicDescription*)inData)->mChannelsPerFrame != gChannelCount, theAnswer = kAudioDeviceUnsupportedFormatError, Done, "BlackHole_SetStreamPropertyData: unsupported channels per frame for kAudioStreamPropertyPhysicalFormat");
 			FailWithAction(((const AudioStreamBasicDescription*)inData)->mBitsPerChannel != kBits_Per_Channel, theAnswer = kAudioDeviceUnsupportedFormatError, Done, "BlackHole_SetStreamPropertyData: unsupported bits per channel for kAudioStreamPropertyPhysicalFormat");
 			FailWithAction(!is_valid_sample_rate(((const AudioStreamBasicDescription*)inData)->mSampleRate), theAnswer = kAudioHardwareIllegalOperationError, Done, "BlackHole_SetStreamPropertyData: unsupported sample rate for kAudioStreamPropertyPhysicalFormat");
 			
@@ -4556,6 +4670,10 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
 	FailWithAction(inDeviceObjectID != kObjectID_Device && inDeviceObjectID != kObjectID_Device2, theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_DoIOOperation: bad device ID");
 	FailWithAction((inStreamObjectID != kObjectID_Stream_Input) && (inStreamObjectID != kObjectID_Stream_Output), theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_DoIOOperation: bad stream ID");
 
+    // WaveCast: active channel count = interleave stride. The HAL stops IO during a channel-count
+    // change, so it is constant for the duration of this call.
+    const UInt32 theChannels = gChannelCount;
+
     // Calculate the ring buffer offsets and splits.
     UInt64 mSampleTime = inOperationID == kAudioServerPlugInIOOperationReadInput ? inIOCycleInfo->mInputTime.mSampleTime : inIOCycleInfo->mOutputTime.mSampleTime;
     UInt32 ringBufferFrameLocationStart = mSampleTime % kRing_Buffer_Frame_Size;
@@ -4582,7 +4700,7 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
         if (gMute_Master_Value || lastOutputSampleTime - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime)
         {
             // Clear the ioMainBuffer
-            vDSP_vclr(ioMainBuffer, 1, inIOBufferFrameSize * kNumber_Of_Channels);
+            vDSP_vclr(ioMainBuffer, 1, inIOBufferFrameSize * theChannels);
             
             // Clear the ring buffer.
             if (!isBufferClear)
@@ -4594,13 +4712,13 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
         else
         {
             // Copy the buffers.
-            memcpy(ioMainBuffer, gRingBuffer + ringBufferFrameLocationStart * kNumber_Of_Channels, firstPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
-            memcpy((Float32*)ioMainBuffer + firstPartFrameSize * kNumber_Of_Channels, gRingBuffer, secondPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+            memcpy(ioMainBuffer, gRingBuffer + ringBufferFrameLocationStart * theChannels, firstPartFrameSize * theChannels * sizeof(Float32));
+            memcpy((Float32*)ioMainBuffer + firstPartFrameSize * theChannels, gRingBuffer, secondPartFrameSize * theChannels * sizeof(Float32));
             
             // Finally we'll apply the output volume to the buffer.
 	    if(kEnableVolumeControl)
 	    {
-	 	vDSP_vsmul(ioMainBuffer, 1, &gVolume_Master_Value, ioMainBuffer, 1, inIOBufferFrameSize * kNumber_Of_Channels);
+	 	vDSP_vsmul(ioMainBuffer, 1, &gVolume_Master_Value, ioMainBuffer, 1, inIOBufferFrameSize * theChannels);
 	    }
 
         }
@@ -4620,8 +4738,8 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
         // Issue with outputting from mirrored device and main device at the same time. Not currently mixing. 
         
         // Copy the buffers.
-        memcpy(gRingBuffer + ringBufferFrameLocationStart * kNumber_Of_Channels, ioMainBuffer, firstPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
-        memcpy(gRingBuffer, (Float32*)ioMainBuffer + firstPartFrameSize * kNumber_Of_Channels, secondPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+        memcpy(gRingBuffer + ringBufferFrameLocationStart * theChannels, ioMainBuffer, firstPartFrameSize * theChannels * sizeof(Float32));
+        memcpy(gRingBuffer, (Float32*)ioMainBuffer + firstPartFrameSize * theChannels, secondPartFrameSize * theChannels * sizeof(Float32));
         
         // Save the last output time.
         lastOutputSampleTime = inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize;
